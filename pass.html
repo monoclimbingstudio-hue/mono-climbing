@@ -88,6 +88,10 @@ tbody tr:hover td { background: #fafafa; }
 .dot-loader span:nth-child(3) { animation-delay: .3s; }
 @keyframes bounce { 0%,80%,100%{transform:scale(.6);opacity:.4} 40%{transform:scale(1);opacity:1} }
 .reload-note { font-size:.78rem; color:var(--sub); margin-left:auto; }
+.tk-btn{font-size:.74rem;padding:4px 8px;border-radius:6px;border:1px solid #c9c9c9;background:#fff;cursor:pointer;margin-right:4px;}
+.tk-btn:hover{background:#f3f3f3;}
+.tk-del{border-color:#e0a0a0;color:#c62828;}
+.tk-btn:disabled{opacity:.5;cursor:default;}
 </style>
 </head>
 <body>
@@ -204,7 +208,12 @@ tbody tr:hover td { background: #fafafa; }
 </div>
 
 <script>
-var SAFE_RETRY = { getPassDashboard:1, searchPassStatus:1 };
+var SAFE_RETRY = { getPassDashboard:1, searchPassStatus:1, getTicketsByOwner:1 };
+// 書き込み系も自動リトライ。二重実行は GAS 側の reqId 重複実行ガード（_dedupe）が防ぐ。
+var WRITE_RETRY = { adjustTicket:1, deleteTicket:1 };
+function _newReqId(){
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10) + '-' + Math.random().toString(36).slice(2, 6);
+}
 function _isTransientErr(res){
   if(!res) return true;
   if(res.ok === false){
@@ -220,7 +229,11 @@ function _isTransientErr(res){
 // スプレッドシートを開く時などに Google 側で起きる一時エラー。少し待って再送すると成功する。
 var _GAS_TRANSIENT_RE = /timeout|timed out|fetch|network|50[234]|unable to open|Service .*(failed|error|unavailable)|internal error|内部エラー|タイムアウト|Too many|同時実行|Service invoked too many|ロック|Lock timeout|Backend Error|Empty response|Rate Limit|一時的/i;
 function callAPI(action, params) {
-  var maxTry = SAFE_RETRY[action] ? 3 : 1;
+  var maxTry = (SAFE_RETRY[action] || WRITE_RETRY[action]) ? 3 : 1;
+  if (WRITE_RETRY[action]) {
+    params = Object.assign({}, params || {});
+    if (!params.reqId) params.reqId = _newReqId();  // リトライしても同じIDを送る
+  }
   function attempt(n){
     return fetch('/api/gas', {
       method:'POST', headers:{'Content-Type':'application/json'},
@@ -263,6 +276,7 @@ function readDashCache(){
     return d;
   } catch(e){ return null; }
 }
+function clearDashCache(){ try { sessionStorage.removeItem('mono_pass_dash_v1'); } catch(e){} }
 function writeDashCache(data){
   try { sessionStorage.setItem(DASH_CACHE_KEY, JSON.stringify({ts: Date.now(), data: data})); } catch(e){}
 }
@@ -349,15 +363,60 @@ function passTable(rows, showDays){
         '<td>' + esc(p.start) + '</td><td>' + esc(p.expiry) + '</td><td>' + daysTag(p.daysLeft) + '</td></tr>';
     }).join('') + '</tbody></table>';
 }
-function ticketTable(rows){
-  if(!rows || !rows.length) return '<div class="empty-state">残回数のある回数券はありません</div>';
-  return '<table><thead><tr><th>購入者番号</th><th>購入者名</th><th>店舗</th><th>購入日</th><th class="num-cell">残回数</th><th>最終利用日</th><th>利用履歴</th></tr></thead><tbody>' +
+function ticketTable(rows, opts){
+  opts = opts || {};
+  if(!rows || !rows.length) return '<div class="empty-state">' + (opts.emptyText || '残回数のある回数券はありません') + '</div>';
+  return '<table><thead><tr><th>購入者番号</th><th>購入者名</th><th>店舗</th><th>購入日</th><th class="num-cell">残回数</th><th>最終利用日</th><th>利用履歴</th><th>修正</th></tr></thead><tbody>' +
     rows.map(function(t){
+      var tid = esc(t.ticketId || '');
+      var btns = t.ticketId
+        ? '<button class="tk-btn tk-edit" data-tid="' + tid + '" data-rem="' + Number(t.remaining) + '" data-total="' + Number(t.total) + '" data-name="' + esc(t.name) + '" title="残回数を手動修正">残回数を修正</button>' +
+          '<button class="tk-btn tk-del" data-tid="' + tid + '" data-name="' + esc(t.name) + '" data-buy="' + esc(t.buyDate) + '" data-rem="' + Number(t.remaining) + '" title="この回数券を台帳から削除">削除</button>'
+        : '';
       return '<tr><td>' + esc(t.code) + '</td><td style="font-weight:700;">' + esc(t.name) + '</td>' +
         '<td><span class="store-chip">' + esc(t.store) + '</span></td><td>' + esc(t.buyDate) + '</td>' +
         '<td class="num-cell" style="font-weight:800;">' + t.remaining + ' / ' + t.total + '</td>' +
-        '<td>' + esc(t.lastUse||'—') + '</td><td style="white-space:normal;font-size:.78rem;color:var(--sub);max-width:340px;">' + esc(t.history||'') + '</td></tr>';
+        '<td>' + esc(t.lastUse||'—') + '</td><td style="white-space:normal;font-size:.78rem;color:var(--sub);max-width:340px;">' + esc(t.history||'') + (t.note ? '<div style="color:#8a6d00;">📝 ' + esc(t.note) + '</div>' : '') + '</td>' +
+        '<td style="white-space:nowrap;">' + btns + '</td></tr>';
     }).join('') + '</tbody></table>';
+}
+
+// 🎫 回数券の手動修正（残回数）・削除。入力ミスで入店記録を消した／二重登録した時などに使う。
+var _tkBusy = false;
+function bindTicketButtons(container){
+  container.querySelectorAll('.tk-edit').forEach(function(b){
+    b.addEventListener('click', function(){
+      if (_tkBusy) return;
+      var tid = b.dataset.tid, cur = Number(b.dataset.rem), total = Number(b.dataset.total);
+      var v = prompt(b.dataset.name + ' さんの回数券（現在 ' + cur + ' / ' + total + ' 回）\n新しい残回数を入力してください（0〜' + Math.max(total, cur) + '）:', String(cur));
+      if (v === null) return;
+      var n = Number(String(v).trim());
+      if (!isFinite(n) || n < 0 || n > 99 || Math.floor(n) !== n) { alert('0〜99 の整数で入力してください'); return; }
+      if (n === cur) return;
+      var note = prompt('修正理由（任意・台帳の備考に残ります）:', '入力ミス修正') || '';
+      _tkBusy = true; b.disabled = true; b.textContent = '修正中...';
+      callAPI('adjustTicket', { ticketId: tid, remaining: n, note: note }).then(function(res){
+        _tkBusy = false;
+        var d = res && res.data;
+        if (res.ok && d && d.ok) { alert('残回数を ' + d.before + ' → ' + d.remaining + ' に修正しました'); clearDashCache(); loadDashboard(); if (typeof refreshTicketDetail === 'function') refreshTicketDetail(); }
+        else { alert('修正できませんでした: ' + ((d && d.error) || res.error || '不明')); b.disabled = false; b.textContent = '残回数を修正'; }
+      });
+    });
+  });
+  container.querySelectorAll('.tk-del').forEach(function(b){
+    b.addEventListener('click', function(){
+      if (_tkBusy) return;
+      var tid = b.dataset.tid;
+      if (!confirm('⚠ ' + b.dataset.name + ' さんの回数券（購入日 ' + b.dataset.buy + '・残 ' + b.dataset.rem + ' 回）を台帳から削除します。\n二重発行された券を消す場合などに使ってください。元に戻せません。よろしいですか？')) return;
+      _tkBusy = true; b.disabled = true; b.textContent = '削除中...';
+      callAPI('deleteTicket', { ticketId: tid }).then(function(res){
+        _tkBusy = false;
+        var d = res && res.data;
+        if (res.ok && d && d.ok) { alert('回数券を削除しました'); clearDashCache(); loadDashboard(); if (typeof refreshTicketDetail === 'function') refreshTicketDetail(); }
+        else { alert('削除できませんでした: ' + ((d && d.error) || res.error || '不明')); b.disabled = false; b.textContent = '削除'; }
+      });
+    });
+  });
 }
 
 function renderList(){
@@ -366,7 +425,7 @@ function renderList(){
   if(curView === 'soon') w.innerHTML = passTable(storeFilter(dash.expiringSoon));
   else if(curView === 'active') w.innerHTML = passTable(storeFilter(dash.activePasses));
   else if(curView === 'expired') w.innerHTML = passTable(storeFilter(dash.recentExpired));
-  else w.innerHTML = ticketTable(storeFilter(dash.activeTickets));
+  else { w.innerHTML = ticketTable(storeFilter(dash.activeTickets)); bindTicketButtons(w); }
 }
 
 document.querySelectorAll('.tab').forEach(function(t){
@@ -398,10 +457,30 @@ function doSearch(){
       }
       var tHtml = '';
       if (h.ticketRemaining > 0) tHtml = '<div class="hit-detail">🎫 回数券: 残り <strong>' + h.ticketRemaining + '</strong> 回</div>';
+      tHtml += '<div style="margin-top:6px;"><button class="tk-btn tk-detail" data-code="' + esc(h.code) + '">🎫 回数券の明細を見る／修正する</button></div><div class="tk-detail-wrap" data-code="' + esc(h.code) + '"></div>';
       return '<div class="hit-card"><span class="hit-name">' + esc(h.name) + '</span><span class="hit-code">会員番号 ' + esc(h.code) + '</span>' + passHtml + tHtml + '</div>';
     }).join('') + (hits.length > 20 ? '<div style="color:var(--sub);font-size:.8rem;margin-top:6px;">他 ' + (hits.length-20) + ' 件</div>' : '');
+    out.querySelectorAll('.tk-detail').forEach(function(b){
+      b.addEventListener('click', function(){ showTicketDetail(b.dataset.code); });
+    });
   });
 }
+// 会員の回数券一覧（残0も含む）を検索結果内に展開。修正・削除ボタン付き
+var _lastDetailCode = null;
+function showTicketDetail(code){
+  var wrap = document.querySelector('.tk-detail-wrap[data-code="' + code + '"]');
+  if (!wrap) return;
+  _lastDetailCode = code;
+  wrap.innerHTML = '<div style="color:var(--sub);font-size:.82rem;padding:6px 0;">読み込み中...</div>';
+  callAPI('getTicketsByOwner', { code: code }).then(function(res){
+    var d = res && res.data;
+    if (!res.ok || !d) { wrap.innerHTML = '<div style="color:#c62828;font-size:.82rem;">取得できませんでした</div>'; return; }
+    var rows = (d.tickets || []).map(function(t){ return Object.assign({ code: code, name: d.ownerName || '' }, t); });
+    wrap.innerHTML = '<div class="table-wrap" style="margin-top:6px;">' + ticketTable(rows, { emptyText: 'この会員の回数券は台帳にありません' }) + '</div>';
+    bindTicketButtons(wrap);
+  });
+}
+function refreshTicketDetail(){ if (_lastDetailCode) showTicketDetail(_lastDetailCode); }
 document.getElementById('qBtn').addEventListener('click', doSearch);
 document.getElementById('qInput').addEventListener('keydown', function(e){ if(e.key==='Enter') doSearch(); });
 

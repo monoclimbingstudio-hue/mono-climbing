@@ -552,8 +552,14 @@ function renderSalesTable(entries) {
             var pos = currentEntries.indexOf(entry); // 参照で位置特定
             if (pos >= 0) currentEntries.splice(pos, 1);
             clearSalesCache(); // 内容が変わったのでキャッシュ破棄
+            try { sessionStorage.removeItem('mono_pass_dash_v1'); } catch(e){} // パス管理のキャッシュも破棄
             renderSalesTable(currentEntries); // 再描画で data-idx を再構築
             renderSummary(currentEntries);
+            // 🎫 月パス・回数券台帳の取り消し結果を通知（回数券購入/利用・月パス購入の行を削除した時）
+            var pi = res.data.passInfo;
+            if (pi && pi.warning) alert('⚠ 入店記録は削除しましたが、回数券・月パス台帳は自動修正できませんでした。\n' + pi.warning);
+            else if (pi && pi.error) alert('⚠ 入店記録は削除しましたが、台帳の取り消しでエラーが発生しました: ' + pi.error + '\nパス管理ページで確認してください');
+            else if (pi && pi.message) alert('✓ ' + pi.message);
           } else {
             alert('削除エラー: ' + (res.data ? res.data.error : res.error || '不明'));
             reenableDelBtns();
